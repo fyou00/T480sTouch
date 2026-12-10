@@ -119,17 +119,6 @@ final class EventSynthesizer {
         guard let ev = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: sy, wheel2: sx, wheel3: 0) else { return }
         ev.post(tap: .cghidEventTap)
     }
-
-    func sendShortcut(keyCode: CGKeyCode, flags: CGEventFlags) {
-        if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {
-            down.flags = flags
-            down.post(tap: .cghidEventTap)
-        }
-        if let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
-            up.flags = flags
-            up.post(tap: .cghidEventTap)
-        }
-    }
 }
 
 // MARK: - Gesture Engine
@@ -139,8 +128,7 @@ final class GestureEngine {
         case oneFingerPending(startPt: CGPoint, currentPt: CGPoint, startTime: TimeInterval)
         case oneFingerDragging(lastPt: CGPoint)
         case oneFingerScrolling(lastPt: CGPoint)
-        case twoFinger(startCenter: CGPoint, lastCenter: CGPoint, lastPinchDist: Double, startTime: TimeInterval, moved: Bool, pinchTriggered: Bool)
-        case threeFinger(startCenter: CGPoint, triggered: Bool)
+        case twoFinger(startCenter: CGPoint, lastCenter: CGPoint, startTime: TimeInterval, moved: Bool)
         case consumed
     }
 
@@ -217,11 +205,9 @@ final class GestureEngine {
                 scheduleLongPress(at: pt)
             } else if count == 2 {
                 let c = midpoint(active.map { $0.screenPoint })
-                let d = distance(active[0].screenPoint, active[1].screenPoint)
-                state = .twoFinger(startCenter: c, lastCenter: c, lastPinchDist: d, startTime: now, moved: false, pinchTriggered: false)
+                state = .twoFinger(startCenter: c, lastCenter: c, startTime: now, moved: false)
             } else if count >= 3 {
-                let c = midpoint(active.prefix(3).map { $0.screenPoint })
-                state = .threeFinger(startCenter: c, triggered: false)
+                state = .consumed
             }
 
         case .oneFingerPending(let startPt, let prevPt, let startTime):
@@ -259,12 +245,10 @@ final class GestureEngine {
             } else if count == 2 {
                 cancelLongPress()
                 let c = midpoint(active.map { $0.screenPoint })
-                let d = distance(active[0].screenPoint, active[1].screenPoint)
-                state = .twoFinger(startCenter: c, lastCenter: c, lastPinchDist: d, startTime: now, moved: false, pinchTriggered: false)
+                state = .twoFinger(startCenter: c, lastCenter: c, startTime: now, moved: false)
             } else {
                 cancelLongPress()
-                let c = midpoint(active.prefix(3).map { $0.screenPoint })
-                state = .threeFinger(startCenter: c, triggered: false)
+                state = .consumed
             }
 
         case .oneFingerDragging(let lastPt):
@@ -282,11 +266,9 @@ final class GestureEngine {
                 synth.leftMouseUp(at: lastPt, clickCount: 1)
                 if count == 2 {
                     let c = midpoint(active.map { $0.screenPoint })
-                    let d = distance(active[0].screenPoint, active[1].screenPoint)
-                    state = .twoFinger(startCenter: c, lastCenter: c, lastPinchDist: d, startTime: now, moved: true, pinchTriggered: false)
+                    state = .twoFinger(startCenter: c, lastCenter: c, startTime: now, moved: true)
                 } else {
-                    let c = midpoint(active.prefix(3).map { $0.screenPoint })
-                    state = .threeFinger(startCenter: c, triggered: false)
+                    state = .consumed
                 }
             }
 
@@ -303,39 +285,24 @@ final class GestureEngine {
                 state = .consumed
             }
 
-        case .twoFinger(let startCenter, let lastCenter, let lastPinchDist, let startTime, let moved, let pinchTriggered):
+        case .twoFinger(let startCenter, let lastCenter, let startTime, let moved):
             if count == 0 {
-                if !moved && !pinchTriggered && (now - startTime) < 0.35 {
+                if !moved && (now - startTime) < 0.35 {
                     synth.rightClick(at: startCenter)
                 }
                 state = .idle
             } else if count == 1 {
-                // One of two fingers lifted; wait until all fingers lift (or fire two-finger tap if never moved)
-                if !moved && !pinchTriggered && (now - startTime) < 0.35 {
+                // One of two fingers lifted; fire two-finger tap if never moved
+                if !moved && (now - startTime) < 0.35 {
                     synth.rightClick(at: startCenter)
                 }
                 state = .consumed
             } else if count == 2 {
                 let c = midpoint(active.map { $0.screenPoint })
-                let d = distance(active[0].screenPoint, active[1].screenPoint)
-                let distDelta = d - lastPinchDist
                 let centerDelta = distance(lastCenter, c)
 
                 var newMoved = moved
-                var newPinchDist = lastPinchDist
-                var newPinchTriggered = pinchTriggered
-
-                if abs(distDelta) > 45.0 && abs(distDelta) > centerDelta * 1.5 {
-                    // Pinch zoom: Cmd + '=' (24) / Cmd + '-' (27)
-                    if distDelta > 0 {
-                        synth.sendShortcut(keyCode: 24, flags: .maskCommand)
-                    } else {
-                        synth.sendShortcut(keyCode: 27, flags: .maskCommand)
-                    }
-                    newPinchDist = d
-                    newPinchTriggered = true
-                    newMoved = true
-                } else if !pinchTriggered && centerDelta > 1.2 {
+                if centerDelta > 1.2 {
                     let dx = Double(c.x - lastCenter.x) * scrollSensitivity
                     let dy = Double(c.y - lastCenter.y) * scrollSensitivity
                     synth.scroll(dx: dx, dy: dy, natural: naturalScrolling)
@@ -343,29 +310,9 @@ final class GestureEngine {
                         newMoved = true
                     }
                 }
-                state = .twoFinger(startCenter: startCenter, lastCenter: c, lastPinchDist: newPinchDist, startTime: startTime, moved: newMoved, pinchTriggered: newPinchTriggered)
+                state = .twoFinger(startCenter: startCenter, lastCenter: c, startTime: startTime, moved: newMoved)
             } else {
-                let c = midpoint(active.prefix(3).map { $0.screenPoint })
-                state = .threeFinger(startCenter: c, triggered: false)
-            }
-
-        case .threeFinger(let startCenter, let triggered):
-            if count == 0 {
-                state = .idle
-            } else if count >= 3 && !triggered {
-                let c = midpoint(active.prefix(3).map { $0.screenPoint })
-                let dx = c.x - startCenter.x
-                let dy = c.y - startCenter.y
-                if abs(dx) > 75 || abs(dy) > 75 {
-                    if abs(dx) > abs(dy) {
-                        // Switch Desktop Spaces: Ctrl + Left (123) / Ctrl + Right (124)
-                        synth.sendShortcut(keyCode: dx < 0 ? 124 : 123, flags: .maskControl)
-                    } else {
-                        // Mission Control: Ctrl + Up (126) / App Expose: Ctrl + Down (125)
-                        synth.sendShortcut(keyCode: dy < 0 ? 126 : 125, flags: .maskControl)
-                    }
-                    state = .threeFinger(startCenter: startCenter, triggered: true)
-                }
+                state = .consumed
             }
 
         case .consumed:
