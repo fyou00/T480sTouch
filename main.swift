@@ -3,6 +3,7 @@ import IOKit
 import IOKit.hid
 import CoreGraphics
 import ApplicationServices
+import Darwin
 
 // MARK: - ELAN 04F3:2398 Constants
 let kElanVendorID: Int = 0x04F3   // 1267
@@ -179,39 +180,173 @@ final class SmartHitTester {
     }
 }
 
+// MARK: - Global Cursor Visibility Controller (Hide on Touch, Show on Trackpad/Mouse)
+final class CursorVisibilityController {
+    private typealias CGSMainConnectionIDFunc = @convention(c) () -> Int32
+    private typealias CGSSetConnectionPropertyFunc = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> CGError
+
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private(set) var isHidden: Bool = false
+    private(set) var backgroundCursorEnabled: Bool = false
+    var hideOnTouchEnabled: Bool = true {
+        didSet {
+            if !hideOnTouchEnabled {
+                show()
+            }
+        }
+    }
+
+    init() {
+        enableSetsCursorInBackground()
+        ensureEventTapStarted()
+    }
+
+    deinit {
+        show()
+        stopEventTap()
+    }
+
+    private func enableSetsCursorInBackground() {
+        guard let handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY) else {
+            TouchLogger.shared.log("CursorController: failed to dlopen CoreGraphics")
+            return
+        }
+        defer { dlclose(handle) }
+
+        guard let mainSym = dlsym(handle, "CGSMainConnectionID"),
+              let setPropSym = dlsym(handle, "CGSSetConnectionProperty") else {
+            TouchLogger.shared.log("CursorController: CGS symbols unavailable")
+            return
+        }
+
+        let mainConn = unsafeBitCast(mainSym, to: CGSMainConnectionIDFunc.self)
+        let setProp = unsafeBitCast(setPropSym, to: CGSSetConnectionPropertyFunc.self)
+        let cid = mainConn()
+        let status = setProp(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+        backgroundCursorEnabled = (status == .success)
+        TouchLogger.shared.log("CursorController: SetsCursorInBackground status=\(status.rawValue) enabled=\(backgroundCursorEnabled)")
+    }
+
+    @discardableResult
+    func ensureEventTapStarted() -> Bool {
+        if let tap = eventTap {
+            if !CGEvent.tapIsEnabled(tap: tap) {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return true
+        }
+
+        let mask: CGEventMask =
+            (1 << CGEventType.mouseMoved.rawValue) |
+            (1 << CGEventType.leftMouseDown.rawValue) |
+            (1 << CGEventType.rightMouseDown.rawValue) |
+            (1 << CGEventType.otherMouseDown.rawValue)
+
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .tailAppendEventTap,
+            options: .listenOnly,
+            eventsOfInterest: mask,
+            callback: { _, type, event, userInfo in
+                guard let userInfo = userInfo else { return Unmanaged.passUnretained(event) }
+                let this = Unmanaged<CursorVisibilityController>.fromOpaque(userInfo).takeUnretainedValue()
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if let t = this.eventTap {
+                        CGEvent.tapEnable(tap: t, enable: true)
+                    }
+                    return Unmanaged.passUnretained(event)
+                }
+                let tag = event.getIntegerValueField(.eventSourceUserData)
+                if tag != EventSynthesizer.syntheticEventTag {
+                    this.show()
+                }
+                return Unmanaged.passUnretained(event)
+            },
+            userInfo: refcon
+        ) else {
+            return false
+        }
+
+        eventTap = tap
+        let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        runLoopSource = src
+        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        TouchLogger.shared.log("CursorController: Mouse unhide event tap active")
+        return true
+    }
+
+    func stopEventTap() {
+        if let src = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+            runLoopSource = nil
+        }
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            eventTap = nil
+        }
+    }
+
+    func hideIfEnabled() {
+        guard hideOnTouchEnabled else { return }
+        guard backgroundCursorEnabled else { return }
+        // Safety guard: never hide cursor unless the physical-mouse unhide tap is active
+        guard ensureEventTapStarted() else { return }
+        guard !isHidden else { return }
+
+        if CGDisplayHideCursor(CGMainDisplayID()) == .success {
+            isHidden = true
+        }
+    }
+
+    func show() {
+        guard isHidden else { return }
+        isHidden = false
+        _ = CGDisplayShowCursor(CGMainDisplayID())
+    }
+}
+
 // MARK: - CGEvent Helpers (with Official Continuous Scroll & Momentum Phases)
 final class EventSynthesizer {
+    static let syntheticEventTag: Int64 = 0x54343830 // 'T480'
     private let source = CGEventSource(stateID: .hidSystemState)
+
+    private func tagAndPost(_ ev: CGEvent) {
+        ev.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+        ev.post(tap: .cghidEventTap)
+    }
 
     func moveMouse(to point: CGPoint) {
         guard let ev = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else { return }
-        ev.post(tap: .cghidEventTap)
+        tagAndPost(ev)
     }
 
     func leftMouseDown(at point: CGPoint, clickCount: Int64 = 1) {
         guard let ev = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left) else { return }
         ev.setIntegerValueField(.mouseEventClickState, value: clickCount)
-        ev.post(tap: .cghidEventTap)
+        tagAndPost(ev)
     }
 
     func leftMouseDragged(to point: CGPoint) {
         guard let ev = CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: point, mouseButton: .left) else { return }
-        ev.post(tap: .cghidEventTap)
+        tagAndPost(ev)
     }
 
     func leftMouseUp(at point: CGPoint, clickCount: Int64 = 1) {
         guard let ev = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else { return }
         ev.setIntegerValueField(.mouseEventClickState, value: clickCount)
-        ev.post(tap: .cghidEventTap)
+        tagAndPost(ev)
     }
 
     func rightClick(at point: CGPoint) {
         moveMouse(to: point)
         if let down = CGEvent(mouseEventSource: source, mouseType: .rightMouseDown, mouseCursorPosition: point, mouseButton: .right) {
-            down.post(tap: .cghidEventTap)
+            tagAndPost(down)
         }
         if let up = CGEvent(mouseEventSource: source, mouseType: .rightMouseUp, mouseCursorPosition: point, mouseButton: .right) {
-            up.post(tap: .cghidEventTap)
+            tagAndPost(up)
         }
     }
 
@@ -246,7 +381,7 @@ final class EventSynthesizer {
             ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: 0)
         }
         ev.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(momentumPhase.rawValue))
-        ev.post(tap: .cghidEventTap)
+        tagAndPost(ev)
     }
 }
 
@@ -383,6 +518,7 @@ final class GestureEngine {
     private let synth = EventSynthesizer()
     private let hitTester = SmartHitTester()
     private lazy var momentum = MomentumScrollController(synth: synth)
+    let cursorController = CursorVisibilityController()
 
     private var state: State = .idle
     private var longPressTimer: Timer?
@@ -505,6 +641,7 @@ final class GestureEngine {
         let count = active.count
 
         if count > 0 {
+            cursorController.hideIfEnabled()
             resetWatchdog()
         } else {
             watchdogTimer?.invalidate()
@@ -856,6 +993,7 @@ final class TouchHIDManager {
         if attachedDevice == device {
             attachedDevice = nil
             gestureEngine.forceReleaseIfNeeded()
+            gestureEngine.cursorController.show()
             statusText = "ELAN Touchscreen Disconnected"
             TouchLogger.shared.log("ELAN Touchscreen removed")
         }
@@ -951,6 +1089,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var modeDragItem: NSMenuItem!
     private var momentumItem: NSMenuItem!
     private var smartDragItem: NSMenuItem!
+    private var hideCursorItem: NSMenuItem!
     private var naturalScrollItem: NSMenuItem!
     private var loginItem: NSMenuItem!
     private var debugLogItem: NSMenuItem!
@@ -999,6 +1138,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if defaults.object(forKey: "smartDragEnabled") != nil {
             hidManager.gestureEngine.smartDragEnabled = defaults.bool(forKey: "smartDragEnabled")
         }
+        if defaults.object(forKey: "hideCursorOnTouch") != nil {
+            hidManager.gestureEngine.cursorController.hideOnTouchEnabled = defaults.bool(forKey: "hideCursorOnTouch")
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        hidManager.gestureEngine.cursorController.show()
+        hidManager.stop()
     }
 
     private func setupMenuBar() {
@@ -1049,6 +1196,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         smartDragItem.target = self
         menu.addItem(smartDragItem)
 
+        hideCursorItem = NSMenuItem(title: "Hide Cursor on Touch", action: #selector(toggleHideCursor), keyEquivalent: "")
+        hideCursorItem.target = self
+        menu.addItem(hideCursorItem)
+
         naturalScrollItem = NSMenuItem(title: "Natural Scrolling", action: #selector(toggleNaturalScroll), keyEquivalent: "")
         naturalScrollItem.target = self
         menu.addItem(naturalScrollItem)
@@ -1093,6 +1244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         modeDragItem.state = hidManager.gestureEngine.oneFingerMode == .drag ? .on : .off
         momentumItem.state = hidManager.gestureEngine.momentumEnabled ? .on : .off
         smartDragItem.state = hidManager.gestureEngine.smartDragEnabled ? .on : .off
+        hideCursorItem.state = hidManager.gestureEngine.cursorController.hideOnTouchEnabled ? .on : .off
         naturalScrollItem.state = hidManager.gestureEngine.naturalScrolling ? .on : .off
         loginItem.state = LoginItemHelper.isEnabled ? .on : .off
         debugLogItem.state = TouchLogger.shared.verbosePackets ? .on : .off
@@ -1118,6 +1270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let hidOK = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
         if axOK && hidOK {
             permMenuItem.title = "Permissions: OK (Accessibility + Input Monitoring)"
+            _ = hidManager.gestureEngine.cursorController.ensureEventTapStarted()
             if !hidManager.isSeized {
                 hidManager.start()
             }
@@ -1131,6 +1284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleWake() {
         TouchLogger.shared.log("System woke from sleep; reconnecting HID manager")
+        hidManager.gestureEngine.cursorController.show()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.hidManager.start()
         }
@@ -1139,6 +1293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleEnabled() {
         hidManager.gestureEngine.enabled.toggle()
         if !hidManager.gestureEngine.enabled {
+            hidManager.gestureEngine.cursorController.show()
             hidManager.stop()
             statusMenuItem.title = "Paused"
         } else {
@@ -1168,6 +1323,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleSmartDrag() {
         hidManager.gestureEngine.smartDragEnabled.toggle()
         defaults.set(hidManager.gestureEngine.smartDragEnabled, forKey: "smartDragEnabled")
+        syncMenuStates()
+    }
+
+    @objc private func toggleHideCursor() {
+        hidManager.gestureEngine.cursorController.hideOnTouchEnabled.toggle()
+        defaults.set(hidManager.gestureEngine.cursorController.hideOnTouchEnabled, forKey: "hideCursorOnTouch")
         syncMenuStates()
     }
 
@@ -1205,6 +1366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quitApp() {
+        hidManager.gestureEngine.cursorController.show()
         hidManager.stop()
         NSApplication.shared.terminate(nil)
     }

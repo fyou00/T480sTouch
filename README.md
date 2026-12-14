@@ -9,6 +9,7 @@ Lightweight native macOS Menu Bar driver for the Lenovo ThinkPad T480s built-in 
 - **Tap-and-drag**: Quick tap then touch & drag to select text or drag files/elements anywhere *(or switch to Classic Mouse Drag in Menu Bar)*
 - **1-finger hold (0.55s)** or **2-finger tap**: Right click
 - **2-finger drag**: Smooth vertical & horizontal scroll
+- **Auto-hide cursor**: Automatically hides the pointer while touching the screen and restores it instantly when moving the Trackpad, TrackPoint, or Mouse *(toggleable in Menu Bar)*
 
 ## Build & Run
 ```bash
