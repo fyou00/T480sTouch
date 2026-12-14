@@ -2,6 +2,7 @@ import Cocoa
 import IOKit
 import IOKit.hid
 import CoreGraphics
+import ApplicationServices
 
 // MARK: - ELAN 04F3:2398 Constants
 let kElanVendorID: Int = 0x04F3   // 1267
@@ -20,8 +21,14 @@ struct TouchContact {
 }
 
 enum OneFingerMode: String {
-    case drag = "drag"
     case scroll = "scroll"
+    case drag = "drag"
+}
+
+enum ScrollAxisLock {
+    case none
+    case vertical
+    case horizontal
 }
 
 // MARK: - Logger
@@ -75,7 +82,104 @@ func builtInDisplayBounds() -> CGRect {
     return CGDisplayBounds(CGMainDisplayID())
 }
 
-// MARK: - CGEvent Helpers
+// MARK: - Smart Accessibility Hit-Tester (Titlebar / Slider / Scrollbar -> Drag)
+final class SmartHitTester {
+    private let systemWide: AXUIElement
+    private let draggableRoles: Set<String> = [
+        "AXSlider",
+        "AXValueIndicator",
+        "AXScrollBar",
+        "AXThumb",
+        "AXSplitter",
+        "AXGrowArea",
+        "AXToolbar",
+        "AXTabGroup",
+        "AXMenuBar",
+        "AXMenuBarItem",
+        "AXColorWell"
+    ]
+
+    init() {
+        systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.025)
+    }
+
+    func shouldPreferDrag(at point: CGPoint) -> Bool {
+        // Always allow dragging across top macOS menu bar
+        let bounds = builtInDisplayBounds()
+        if point.y - bounds.origin.y <= 26.0 {
+            return true
+        }
+
+        guard AXIsProcessTrusted() else { return false }
+
+        var elementRef: AXUIElement?
+        let err = AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &elementRef)
+        guard err == .success, let element = elementRef else { return false }
+
+        // Check element role and its immediate parent role
+        if let role = copyStringAttr(element, kAXRoleAttribute), draggableRoles.contains(role) {
+            return true
+        }
+
+        var parentRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXParentAttribute as CFString, &parentRef) == .success,
+           let parent = parentRef, CFGetTypeID(parent) == AXUIElementGetTypeID() {
+            let parentEl = parent as! AXUIElement
+            if let parentRole = copyStringAttr(parentEl, kAXRoleAttribute), draggableRoles.contains(parentRole) {
+                return true
+            }
+        }
+
+        // Check if touching window titlebar area (top 34pt of the owning AXWindow)
+        if let windowEl = copyWindowElement(from: element), let winFrame = copyFrame(of: windowEl) {
+            let distFromTop = point.y - winFrame.origin.y
+            if distFromTop >= -4.0 && distFromTop <= 34.0 {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private func copyStringAttr(_ el: AXUIElement, _ attr: String) -> String? {
+        var val: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &val) == .success else { return nil }
+        return val as? String
+    }
+
+    private func copyWindowElement(from el: AXUIElement) -> AXUIElement? {
+        if copyStringAttr(el, kAXRoleAttribute) == "AXWindow" {
+            return el
+        }
+        var winRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXWindowAttribute as CFString, &winRef) == .success,
+           let win = winRef, CFGetTypeID(win) == AXUIElementGetTypeID() {
+            return (win as! AXUIElement)
+        }
+        return nil
+    }
+
+    private func copyFrame(of el: AXUIElement) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posVal = posRef, CFGetTypeID(posVal) == AXValueGetTypeID(),
+              let sizeVal = sizeRef, CFGetTypeID(sizeVal) == AXValueGetTypeID() else {
+            return nil
+        }
+        var pos = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &pos),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &size) else {
+            return nil
+        }
+        return CGRect(origin: pos, size: size)
+    }
+}
+
+// MARK: - CGEvent Helpers (with Official Continuous Scroll & Momentum Phases)
 final class EventSynthesizer {
     private let source = CGEventSource(stateID: .hidSystemState)
 
@@ -111,28 +215,175 @@ final class EventSynthesizer {
         }
     }
 
-    func scroll(dx: Double, dy: Double, natural: Bool) {
-        let sign: Double = natural ? 1.0 : -1.0
-        let sy = Int32((dy * sign).rounded())
-        let sx = Int32((dx * sign).rounded())
-        if sy == 0 && sx == 0 { return }
-        guard let ev = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: sy, wheel2: sx, wheel3: 0) else { return }
+    func postScroll(
+        dx: Int32,
+        dy: Int32,
+        scrollPhase: CGScrollPhase? = nil,
+        momentumPhase: CGMomentumScrollPhase = .none
+    ) {
+        // Phase-end events may carry zero deltas; skip zero-delta events only when no phase transition is signaled
+        if dx == 0 && dy == 0 && scrollPhase == nil && momentumPhase == .none {
+            return
+        }
+        guard let ev = CGEvent(
+            scrollWheelEvent2Source: source,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: dy,
+            wheel2: dx,
+            wheel3: 0
+        ) else { return }
+
+        ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(dy))
+        ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(dx))
+        ev.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: Double(dy))
+        ev.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: Double(dx))
+
+        if let phase = scrollPhase {
+            ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
+        } else {
+            ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: 0)
+        }
+        ev.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(momentumPhase.rawValue))
         ev.post(tap: .cghidEventTap)
     }
 }
 
-// MARK: - Gesture Engine
+// MARK: - 60Hz Momentum / Inertia Scroll Controller
+final class MomentumScrollController {
+    private struct Sample {
+        let time: TimeInterval
+        let dx: Double
+        let dy: Double
+    }
+
+    private let synth: EventSynthesizer
+    private var samples: [Sample] = []
+    private var timer: Timer?
+    private var vx: Double = 0
+    private var vy: Double = 0
+    private var remX: Double = 0
+    private var remY: Double = 0
+    private var sentBegin: Bool = false
+
+    private(set) var isGliding: Bool = false
+
+    init(synth: EventSynthesizer) {
+        self.synth = synth
+    }
+
+    func resetSamples() {
+        samples.removeAll(keepingCapacity: true)
+    }
+
+    func recordDelta(dx: Double, dy: Double, time: TimeInterval) {
+        samples.append(Sample(time: time, dx: dx, dy: dy))
+        let cutoff = time - 0.085
+        while let first = samples.first, first.time < cutoff {
+            samples.removeFirst()
+        }
+    }
+
+    @discardableResult
+    func stop() -> Bool {
+        let wasGliding = isGliding
+        timer?.invalidate()
+        timer = nil
+        if isGliding {
+            isGliding = false
+            synth.postScroll(dx: 0, dy: 0, scrollPhase: nil, momentumPhase: .end)
+        }
+        vx = 0
+        vy = 0
+        remX = 0
+        remY = 0
+        sentBegin = false
+        return wasGliding
+    }
+
+    func launchIfFastEnough(now: TimeInterval) {
+        let cutoff = now - 0.085
+        let recent = samples.filter { $0.time >= cutoff }
+        samples.removeAll(keepingCapacity: true)
+
+        guard let first = recent.first, let last = recent.last else { return }
+        // If finger paused > 65ms before lift, don't launch momentum
+        if (now - last.time) > 0.065 { return }
+
+        let dt = max(now - first.time, 0.016)
+        var sumX = 0.0
+        var sumY = 0.0
+        for s in recent {
+            sumX += s.dx
+            sumY += s.dy
+        }
+
+        let rawVx = sumX / dt
+        let rawVy = sumY / dt
+        let speed = hypot(rawVx, rawVy)
+        guard speed > 130.0 else { return }
+
+        // Clamp peak velocity so ultra-fast flicks stay smooth & controllable
+        let maxSpeed = 4800.0
+        let scale = speed > maxSpeed ? (maxSpeed / speed) : 1.0
+        vx = rawVx * scale
+        vy = rawVy * scale
+        remX = 0
+        remY = 0
+        sentBegin = false
+        isGliding = true
+
+        timer?.invalidate()
+        let frameInterval: TimeInterval = 1.0 / 60.0
+        timer = Timer.scheduledTimer(withTimeInterval: frameInterval, repeats: true) { [weak self] _ in
+            self?.step(dt: frameInterval)
+        }
+        if let t = timer {
+            RunLoop.main.add(t, forMode: .common)
+        }
+    }
+
+    private func step(dt: TimeInterval) {
+        guard isGliding else { return }
+
+        let friction = 0.925
+        vx *= friction
+        vy *= friction
+
+        if hypot(vx, vy) < 18.0 {
+            _ = stop()
+            return
+        }
+
+        let stepX = vx * dt + remX
+        let stepY = vy * dt + remY
+        let ix = Int32(stepX.rounded(.towardZero))
+        let iy = Int32(stepY.rounded(.towardZero))
+        remX = stepX - Double(ix)
+        remY = stepY - Double(iy)
+
+        let phase: CGMomentumScrollPhase = sentBegin ? .continuous : .begin
+        sentBegin = true
+        synth.postScroll(dx: ix, dy: iy, scrollPhase: nil, momentumPhase: phase)
+    }
+}
+
+// MARK: - Gesture Engine (Windows-Grade 1-Finger Scroll + Smart Drag)
 final class GestureEngine {
     enum State {
         case idle
-        case oneFingerPending(startPt: CGPoint, currentPt: CGPoint, startTime: TimeInterval)
+        case oneFingerPending(startPt: CGPoint, currentPt: CGPoint, startTime: TimeInterval, suppressedTap: Bool, tapAndDragArmed: Bool)
         case oneFingerDragging(lastPt: CGPoint)
-        case oneFingerScrolling(lastPt: CGPoint)
-        case twoFinger(startCenter: CGPoint, lastCenter: CGPoint, startTime: TimeInterval, moved: Bool)
+        case oneFingerScrolling(lastPt: CGPoint, axisLock: ScrollAxisLock)
+        case twoFinger(startCenter: CGPoint, lastCenter: CGPoint, startTime: TimeInterval, moved: Bool, scrollStarted: Bool)
         case consumed
     }
 
     private let synth = EventSynthesizer()
+    private let hitTester = SmartHitTester()
+    private lazy var momentum = MomentumScrollController(synth: synth)
+
     private var state: State = .idle
     private var longPressTimer: Timer?
     private var watchdogTimer: Timer?
@@ -141,10 +392,17 @@ final class GestureEngine {
     private var lastTapPoint: CGPoint = .zero
     private var tapStreak: Int64 = 0
 
+    // Sub-pixel scroll remainders
+    private var scrollRemX: Double = 0
+    private var scrollRemY: Double = 0
+
     var enabled: Bool = true
-    var oneFingerMode: OneFingerMode = .drag
+    var oneFingerMode: OneFingerMode = .scroll
     var naturalScrolling: Bool = true
-    var scrollSensitivity: Double = 1.6
+    var momentumEnabled: Bool = true
+    var smartDragEnabled: Bool = true
+    var oneFingerScrollSensitivity: Double = 1.15
+    var twoFingerScrollSensitivity: Double = 1.5
 
     private func distance(_ a: CGPoint, _ b: CGPoint) -> Double {
         hypot(Double(a.x - b.x), Double(a.y - b.y))
@@ -173,10 +431,67 @@ final class GestureEngine {
 
     func forceReleaseIfNeeded() {
         cancelLongPress()
-        if case .oneFingerDragging(let lastPt) = state {
+        _ = momentum.stop()
+        switch state {
+        case .oneFingerDragging(let lastPt):
             synth.leftMouseUp(at: lastPt)
+        case .oneFingerScrolling:
+            synth.postScroll(dx: 0, dy: 0, scrollPhase: .ended)
+        case .twoFinger(_, _, _, _, let scrollStarted) where scrollStarted:
+            synth.postScroll(dx: 0, dy: 0, scrollPhase: .ended)
+        default:
+            break
         }
+        scrollRemX = 0
+        scrollRemY = 0
         state = .idle
+    }
+
+    private func emitContinuousScroll(
+        rawDx: Double,
+        rawDy: Double,
+        sensitivity: Double,
+        phase: CGScrollPhase,
+        axisLock: ScrollAxisLock,
+        now: TimeInterval,
+        recordMomentum: Bool
+    ) {
+        let sign: Double = naturalScrolling ? 1.0 : -1.0
+        var dx = rawDx * sensitivity * sign
+        var dy = rawDy * sensitivity * sign
+
+        switch axisLock {
+        case .vertical:
+            dx = 0
+        case .horizontal:
+            dy = 0
+        case .none:
+            break
+        }
+
+        if recordMomentum {
+            momentum.recordDelta(dx: dx, dy: dy, time: now)
+        }
+
+        let totalX = dx + scrollRemX
+        let totalY = dy + scrollRemY
+        let ix = Int32(totalX.rounded(.towardZero))
+        let iy = Int32(totalY.rounded(.towardZero))
+        scrollRemX = totalX - Double(ix)
+        scrollRemY = totalY - Double(iy)
+
+        synth.postScroll(dx: ix, dy: iy, scrollPhase: phase)
+    }
+
+    private func decideAxisLock(dx: Double, dy: Double) -> ScrollAxisLock {
+        let adx = abs(dx)
+        let ady = abs(dy)
+        if ady > adx * 2.1 {
+            return .vertical
+        } else if adx > ady * 2.1 {
+            return .horizontal
+        }
+        return .none
     }
 
     func handleContacts(_ contacts: [TouchContact]) {
@@ -200,52 +515,105 @@ final class GestureEngine {
         case .idle:
             if count == 1 {
                 let pt = active[0].screenPoint
-                state = .oneFingerPending(startPt: pt, currentPt: pt, startTime: now)
-                synth.moveMouse(to: pt)
-                scheduleLongPress(at: pt)
+                let stoppedGlide = momentum.stop()
+                let tapAndDragArmed = !stoppedGlide
+                    && (now - lastTapTime) < 0.28
+                    && distance(pt, lastTapPoint) < 35.0
+                state = .oneFingerPending(
+                    startPt: pt,
+                    currentPt: pt,
+                    startTime: now,
+                    suppressedTap: stoppedGlide,
+                    tapAndDragArmed: tapAndDragArmed
+                )
+                if !stoppedGlide {
+                    synth.moveMouse(to: pt)
+                    scheduleLongPress(at: pt)
+                }
             } else if count == 2 {
+                _ = momentum.stop()
                 let c = midpoint(active.map { $0.screenPoint })
-                state = .twoFinger(startCenter: c, lastCenter: c, startTime: now, moved: false)
+                scrollRemX = 0
+                scrollRemY = 0
+                momentum.resetSamples()
+                state = .twoFinger(startCenter: c, lastCenter: c, startTime: now, moved: false, scrollStarted: false)
             } else if count >= 3 {
+                _ = momentum.stop()
                 state = .consumed
             }
 
-        case .oneFingerPending(let startPt, let prevPt, let startTime):
+        case .oneFingerPending(let startPt, let prevPt, let startTime, let suppressedTap, let tapAndDragArmed):
             if count == 0 {
                 cancelLongPress()
-                let isMultiTap = (now - lastTapTime) < 0.35 && distance(startPt, lastTapPoint) < 30.0
-                tapStreak = isMultiTap ? min(tapStreak + 1, 3) : 1
-                lastTapTime = now
-                lastTapPoint = startPt
-                synth.moveMouse(to: startPt)
-                synth.leftMouseDown(at: startPt, clickCount: tapStreak)
-                synth.leftMouseUp(at: startPt, clickCount: tapStreak)
+                if !suppressedTap {
+                    let isMultiTap = (now - lastTapTime) < 0.35 && distance(startPt, lastTapPoint) < 30.0
+                    tapStreak = isMultiTap ? min(tapStreak + 1, 3) : 1
+                    lastTapTime = now
+                    lastTapPoint = startPt
+                    synth.moveMouse(to: startPt)
+                    synth.leftMouseDown(at: startPt, clickCount: tapStreak)
+                    synth.leftMouseUp(at: startPt, clickCount: tapStreak)
+                }
                 state = .idle
             } else if count == 1 {
                 let curPt = active[0].screenPoint
                 let movedDist = distance(startPt, curPt)
-                if movedDist > 10.0 {
+                if movedDist > 8.5 {
                     cancelLongPress()
+                    let preferDrag: Bool
                     switch oneFingerMode {
                     case .drag:
+                        preferDrag = true
+                    case .scroll:
+                        if tapAndDragArmed {
+                            preferDrag = true
+                        } else if smartDragEnabled && hitTester.shouldPreferDrag(at: startPt) {
+                            preferDrag = true
+                        } else {
+                            preferDrag = false
+                        }
+                    }
+
+                    if preferDrag {
                         synth.moveMouse(to: startPt)
                         synth.leftMouseDown(at: startPt, clickCount: 1)
                         synth.leftMouseDragged(to: curPt)
                         state = .oneFingerDragging(lastPt: curPt)
-                    case .scroll:
-                        synth.moveMouse(to: curPt)
-                        let dx = Double(curPt.x - prevPt.x) * scrollSensitivity
-                        let dy = Double(curPt.y - prevPt.y) * scrollSensitivity
-                        synth.scroll(dx: dx, dy: dy, natural: naturalScrolling)
-                        state = .oneFingerScrolling(lastPt: curPt)
+                    } else {
+                        synth.moveMouse(to: startPt)
+                        scrollRemX = 0
+                        scrollRemY = 0
+                        momentum.resetSamples()
+                        let initDx = Double(curPt.x - startPt.x)
+                        let initDy = Double(curPt.y - startPt.y)
+                        let lock = decideAxisLock(dx: initDx, dy: initDy)
+                        emitContinuousScroll(
+                            rawDx: Double(curPt.x - prevPt.x),
+                            rawDy: Double(curPt.y - prevPt.y),
+                            sensitivity: oneFingerScrollSensitivity,
+                            phase: .began,
+                            axisLock: lock,
+                            now: now,
+                            recordMomentum: momentumEnabled
+                        )
+                        state = .oneFingerScrolling(lastPt: curPt, axisLock: lock)
                     }
                 } else {
-                    state = .oneFingerPending(startPt: startPt, currentPt: curPt, startTime: startTime)
+                    state = .oneFingerPending(
+                        startPt: startPt,
+                        currentPt: curPt,
+                        startTime: startTime,
+                        suppressedTap: suppressedTap,
+                        tapAndDragArmed: tapAndDragArmed
+                    )
                 }
             } else if count == 2 {
                 cancelLongPress()
                 let c = midpoint(active.map { $0.screenPoint })
-                state = .twoFinger(startCenter: c, lastCenter: c, startTime: now, moved: false)
+                scrollRemX = 0
+                scrollRemY = 0
+                momentum.resetSamples()
+                state = .twoFinger(startCenter: c, lastCenter: c, startTime: now, moved: false, scrollStarted: false)
             } else {
                 cancelLongPress()
                 state = .consumed
@@ -262,56 +630,112 @@ final class GestureEngine {
                 }
                 state = .oneFingerDragging(lastPt: curPt)
             } else {
-                // Release drag cleanly before switching to multi-finger
                 synth.leftMouseUp(at: lastPt, clickCount: 1)
                 if count == 2 {
                     let c = midpoint(active.map { $0.screenPoint })
-                    state = .twoFinger(startCenter: c, lastCenter: c, startTime: now, moved: true)
+                    scrollRemX = 0
+                    scrollRemY = 0
+                    momentum.resetSamples()
+                    state = .twoFinger(startCenter: c, lastCenter: c, startTime: now, moved: true, scrollStarted: false)
                 } else {
                     state = .consumed
                 }
             }
 
-        case .oneFingerScrolling(let lastPt):
+        case .oneFingerScrolling(let lastPt, let axisLock):
             if count == 0 {
+                synth.postScroll(dx: 0, dy: 0, scrollPhase: .ended)
+                if momentumEnabled {
+                    momentum.launchIfFastEnough(now: now)
+                }
+                scrollRemX = 0
+                scrollRemY = 0
                 state = .idle
             } else if count == 1 {
                 let curPt = active[0].screenPoint
-                let dx = Double(curPt.x - lastPt.x) * scrollSensitivity
-                let dy = Double(curPt.y - lastPt.y) * scrollSensitivity
-                synth.scroll(dx: dx, dy: dy, natural: naturalScrolling)
-                state = .oneFingerScrolling(lastPt: curPt)
+                let rawDx = Double(curPt.x - lastPt.x)
+                let rawDy = Double(curPt.y - lastPt.y)
+
+                // Unlock axis if user strongly pulls in the perpendicular direction
+                var nextLock = axisLock
+                if axisLock == .vertical && abs(rawDx) > 16.0 && abs(rawDx) > abs(rawDy) * 1.8 {
+                    nextLock = .none
+                } else if axisLock == .horizontal && abs(rawDy) > 16.0 && abs(rawDy) > abs(rawDx) * 1.8 {
+                    nextLock = .none
+                }
+
+                emitContinuousScroll(
+                    rawDx: rawDx,
+                    rawDy: rawDy,
+                    sensitivity: oneFingerScrollSensitivity,
+                    phase: .changed,
+                    axisLock: nextLock,
+                    now: now,
+                    recordMomentum: momentumEnabled
+                )
+                state = .oneFingerScrolling(lastPt: curPt, axisLock: nextLock)
             } else {
+                synth.postScroll(dx: 0, dy: 0, scrollPhase: .ended)
+                scrollRemX = 0
+                scrollRemY = 0
                 state = .consumed
             }
 
-        case .twoFinger(let startCenter, let lastCenter, let startTime, let moved):
+        case .twoFinger(let startCenter, let lastCenter, let startTime, let moved, let scrollStarted):
             if count == 0 {
-                if !moved && (now - startTime) < 0.35 {
+                if scrollStarted {
+                    synth.postScroll(dx: 0, dy: 0, scrollPhase: .ended)
+                    if momentumEnabled {
+                        momentum.launchIfFastEnough(now: now)
+                    }
+                } else if !moved && (now - startTime) < 0.35 {
                     synth.rightClick(at: startCenter)
                 }
+                scrollRemX = 0
+                scrollRemY = 0
                 state = .idle
             } else if count == 1 {
-                // One of two fingers lifted; fire two-finger tap if never moved
-                if !moved && (now - startTime) < 0.35 {
+                if scrollStarted {
+                    synth.postScroll(dx: 0, dy: 0, scrollPhase: .ended)
+                    if momentumEnabled {
+                        momentum.launchIfFastEnough(now: now)
+                    }
+                } else if !moved && (now - startTime) < 0.35 {
                     synth.rightClick(at: startCenter)
                 }
+                scrollRemX = 0
+                scrollRemY = 0
                 state = .consumed
             } else if count == 2 {
                 let c = midpoint(active.map { $0.screenPoint })
                 let centerDelta = distance(lastCenter, c)
 
                 var newMoved = moved
+                var newScrollStarted = scrollStarted
                 if centerDelta > 1.2 {
-                    let dx = Double(c.x - lastCenter.x) * scrollSensitivity
-                    let dy = Double(c.y - lastCenter.y) * scrollSensitivity
-                    synth.scroll(dx: dx, dy: dy, natural: naturalScrolling)
+                    if !newScrollStarted {
+                        synth.moveMouse(to: startCenter)
+                    }
+                    let phase: CGScrollPhase = newScrollStarted ? .changed : .began
+                    emitContinuousScroll(
+                        rawDx: Double(c.x - lastCenter.x),
+                        rawDy: Double(c.y - lastCenter.y),
+                        sensitivity: twoFingerScrollSensitivity,
+                        phase: phase,
+                        axisLock: .none,
+                        now: now,
+                        recordMomentum: momentumEnabled
+                    )
+                    newScrollStarted = true
                     if distance(startCenter, c) > 12.0 {
                         newMoved = true
                     }
                 }
-                state = .twoFinger(startCenter: startCenter, lastCenter: c, startTime: startTime, moved: newMoved)
+                state = .twoFinger(startCenter: startCenter, lastCenter: c, startTime: startTime, moved: newMoved, scrollStarted: newScrollStarted)
             } else {
+                if scrollStarted {
+                    synth.postScroll(dx: 0, dy: 0, scrollPhase: .ended)
+                }
                 state = .consumed
             }
 
@@ -326,8 +750,8 @@ final class GestureEngine {
         cancelLongPress()
         longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.55, repeats: false) { [weak self] _ in
             guard let self = self else { return }
-            if case .oneFingerPending(let startPt, let curPt, _) = self.state {
-                if self.distance(startPt, curPt) < 12.0 {
+            if case .oneFingerPending(let startPt, let curPt, _, let suppressedTap, _) = self.state {
+                if !suppressedTap && self.distance(startPt, curPt) < 12.0 {
                     self.synth.rightClick(at: startPt)
                     self.state = .consumed
                 }
@@ -386,14 +810,14 @@ final class TouchHIDManager {
         var openRes = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeSeizeDevice))
         if openRes == kIOReturnSuccess {
             isSeized = true
-            TouchLogger.shared.log("IOHIDManager opened in SEIZE mode")
+            TouchLogger.shared.log("IOHIDManager opened in SEIZE mode (AXTrusted=\(AXIsProcessTrusted()))")
             statusText = "Waiting for ELAN Touchscreen (Seized)..."
         } else {
             TouchLogger.shared.log("Seize open failed (\(String(format: "0x%x", openRes))), falling back to shared open")
             openRes = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
             isSeized = false
             if openRes == kIOReturnSuccess {
-                TouchLogger.shared.log("IOHIDManager opened in SHARED mode")
+                TouchLogger.shared.log("IOHIDManager opened in SHARED mode (AXTrusted=\(AXIsProcessTrusted()))")
                 statusText = "Waiting for ELAN Touchscreen (Shared)..."
             } else {
                 TouchLogger.shared.log("IOHIDManager open failed: \(String(format: "0x%x", openRes))")
@@ -442,7 +866,6 @@ final class TouchHIDManager {
         guard length >= 115 else { return }
 
         let bytes = Array(UnsafeBufferPointer(start: report, count: length))
-        // Determine if Report ID byte (0x01) is included at index 0
         let offset = (length >= 116 && bytes[0] == 0x01) ? 1 : 0
         guard bytes.count >= offset + 115 else { return }
 
@@ -524,8 +947,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusMenuItem: NSMenuItem!
     private var permMenuItem: NSMenuItem!
     private var enableMenuItem: NSMenuItem!
-    private var modeDragItem: NSMenuItem!
     private var modeScrollItem: NSMenuItem!
+    private var modeDragItem: NSMenuItem!
+    private var momentumItem: NSMenuItem!
+    private var smartDragItem: NSMenuItem!
     private var naturalScrollItem: NSMenuItem!
     private var loginItem: NSMenuItem!
     private var debugLogItem: NSMenuItem!
@@ -545,7 +970,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         hidManager.start()
 
-        // Reconnect after sleep/wake
         NSWorkspace.shared.notificationCenter.addObserver(
             self,
             selector: #selector(handleWake),
@@ -553,7 +977,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
 
-        // Periodically refresh permission status & auto-upgrade to Seize when permission granted
         permTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.refreshPermissionStatus()
         }
@@ -561,11 +984,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func loadPreferences() {
-        if let rawMode = defaults.string(forKey: "oneFingerMode"), let m = OneFingerMode(rawValue: rawMode) {
+        // Default to Windows Smart Scroll (1-finger scroll + momentum + smart drag)
+        if let rawMode = defaults.string(forKey: "oneFingerModeV2"), let m = OneFingerMode(rawValue: rawMode) {
             hidManager.gestureEngine.oneFingerMode = m
+        } else {
+            hidManager.gestureEngine.oneFingerMode = .scroll
         }
         if defaults.object(forKey: "naturalScrolling") != nil {
             hidManager.gestureEngine.naturalScrolling = defaults.bool(forKey: "naturalScrolling")
+        }
+        if defaults.object(forKey: "momentumEnabled") != nil {
+            hidManager.gestureEngine.momentumEnabled = defaults.bool(forKey: "momentumEnabled")
+        }
+        if defaults.object(forKey: "smartDragEnabled") != nil {
+            hidManager.gestureEngine.smartDragEnabled = defaults.bool(forKey: "smartDragEnabled")
         }
     }
 
@@ -595,17 +1027,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        let modeHeader = NSMenuItem(title: "1-Finger Drag Behavior:", action: nil, keyEquivalent: "")
+        let modeHeader = NSMenuItem(title: "1-Finger Touch Mode:", action: nil, keyEquivalent: "")
         modeHeader.isEnabled = false
         menu.addItem(modeHeader)
 
-        modeDragItem = NSMenuItem(title: "  Mouse Drag / Select (Recommended)", action: #selector(selectDragMode), keyEquivalent: "")
+        modeScrollItem = NSMenuItem(title: "  Windows Smart Scroll (Recommended)", action: #selector(selectScrollMode), keyEquivalent: "")
+        modeScrollItem.target = self
+        menu.addItem(modeScrollItem)
+
+        modeDragItem = NSMenuItem(title: "  Classic Mouse Drag / Select", action: #selector(selectDragMode), keyEquivalent: "")
         modeDragItem.target = self
         menu.addItem(modeDragItem)
 
-        modeScrollItem = NSMenuItem(title: "  Touch Scroll (iPad-style)", action: #selector(selectScrollMode), keyEquivalent: "")
-        modeScrollItem.target = self
-        menu.addItem(modeScrollItem)
+        menu.addItem(NSMenuItem.separator())
+
+        momentumItem = NSMenuItem(title: "Scroll Momentum (Inertia)", action: #selector(toggleMomentum), keyEquivalent: "")
+        momentumItem.target = self
+        menu.addItem(momentumItem)
+
+        smartDragItem = NSMenuItem(title: "Smart Titlebar / Slider Drag", action: #selector(toggleSmartDrag), keyEquivalent: "")
+        smartDragItem.target = self
+        menu.addItem(smartDragItem)
 
         naturalScrollItem = NSMenuItem(title: "Natural Scrolling", action: #selector(toggleNaturalScroll), keyEquivalent: "")
         naturalScrollItem.target = self
@@ -647,8 +1089,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func syncMenuStates() {
         enableMenuItem.state = hidManager.gestureEngine.enabled ? .on : .off
-        modeDragItem.state = hidManager.gestureEngine.oneFingerMode == .drag ? .on : .off
         modeScrollItem.state = hidManager.gestureEngine.oneFingerMode == .scroll ? .on : .off
+        modeDragItem.state = hidManager.gestureEngine.oneFingerMode == .drag ? .on : .off
+        momentumItem.state = hidManager.gestureEngine.momentumEnabled ? .on : .off
+        smartDragItem.state = hidManager.gestureEngine.smartDragEnabled ? .on : .off
         naturalScrollItem.state = hidManager.gestureEngine.naturalScrolling ? .on : .off
         loginItem.state = LoginItemHelper.isEnabled ? .on : .off
         debugLogItem.state = TouchLogger.shared.verbosePackets ? .on : .off
@@ -660,11 +1104,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func requestPermissionsIfNeeded() {
-        // Trigger macOS Accessibility prompt if not trusted yet
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
 
-        // Trigger macOS Input Monitoring prompt if not granted yet
         let hidAccess = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)
         if hidAccess != kIOHIDAccessTypeGranted {
             IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
@@ -707,13 +1149,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func selectDragMode() {
         hidManager.gestureEngine.oneFingerMode = .drag
-        defaults.set(OneFingerMode.drag.rawValue, forKey: "oneFingerMode")
+        defaults.set(OneFingerMode.drag.rawValue, forKey: "oneFingerModeV2")
         syncMenuStates()
     }
 
     @objc private func selectScrollMode() {
         hidManager.gestureEngine.oneFingerMode = .scroll
-        defaults.set(OneFingerMode.scroll.rawValue, forKey: "oneFingerMode")
+        defaults.set(OneFingerMode.scroll.rawValue, forKey: "oneFingerModeV2")
+        syncMenuStates()
+    }
+
+    @objc private func toggleMomentum() {
+        hidManager.gestureEngine.momentumEnabled.toggle()
+        defaults.set(hidManager.gestureEngine.momentumEnabled, forKey: "momentumEnabled")
+        syncMenuStates()
+    }
+
+    @objc private func toggleSmartDrag() {
+        hidManager.gestureEngine.smartDragEnabled.toggle()
+        defaults.set(hidManager.gestureEngine.smartDragEnabled, forKey: "smartDragEnabled")
         syncMenuStates()
     }
 
